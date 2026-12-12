@@ -13,8 +13,21 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="for.">
   <link rel="manifest" href="/manifest.webmanifest">
+  <style>
+    /* First-paint splash: inline so it shows before any bundle arrives.
+       React replaces #root content on mount, removing this automatically. */
+    html,body{margin:0;background:#f8f7f1}
+    .boot-splash{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px}
+    .boot-mark{font:600 34px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#3d3830;letter-spacing:.01em}
+    .boot-dots{display:flex;gap:7px}
+    .boot-dots span{width:7px;height:7px;border-radius:50%;background:#c9bfa8;animation:boot-pulse 1.1s ease-in-out infinite}
+    .boot-dots span:nth-child(2){animation-delay:.16s}
+    .boot-dots span:nth-child(3){animation-delay:.32s}
+    @keyframes boot-pulse{0%,100%{opacity:.25;transform:translateY(0)}50%{opacity:1;transform:translateY(-3px)}}
+    @media (prefers-reduced-motion:reduce){.boot-dots span{animation:none;opacity:.6}}
+  </style>
   <script src="https://telegram.org/js/telegram-web-app.js?64" defer></script>
   <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
-<body><div id="root"></div><script type="module" src="/src/main.jsx"></script></body>
+<body><div id="root"><div class="boot-splash" aria-hidden="true"><div class="boot-mark">for.</div><div class="boot-dots"><span></span><span></span><span></span></div></div></div><script type="module" src="/src/main.jsx"></script></body>
 </html>

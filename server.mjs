@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { gzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -24,6 +26,22 @@ import { createReactionNotificationService, createCloudTasksReactionQueue } from
 import { createPushCleanupService } from './push-cleanup.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
+const gzipAsync = promisify(gzip);
+// The app shell (JS+CSS) is ~840KB raw; on a phone webview that reads as a
+// blank page that "won't open". Compress text responses, and cache static
+// files (raw + gzipped) in memory: their names are content-hashed per deploy
+// and index.html only changes with a deploy, so a process-lifetime cache is
+// exact. Restart the process to pick up a rebuilt dist locally.
+const staticCache = new Map();
+async function staticFile(file) {
+  let entry = staticCache.get(file);
+  if (!entry) {
+    const raw = await readFile(file);
+    entry = { raw, gz: /\.(html|js|css|svg|webmanifest)$/.test(file) ? await gzipAsync(raw, { level: 9 }) : null };
+    staticCache.set(file, entry);
+  }
+  return entry;
+}
 const { version } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
 const release = { version, commit: process.env.APP_COMMIT || null, revision: process.env.K_REVISION || null };
 
@@ -182,8 +200,17 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
     // operator explicitly enables background persistence, finish writes before
     // acknowledging success there. Local requests keep the debounced fast path.
     if (!asyncPersist && status < 400) await store.flush();
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-    res.end(JSON.stringify(data));
+    const body = Buffer.from(JSON.stringify(data));
+    // Profile payloads carry avatar data URLs and ledger history; gzip cuts
+    // them several-fold on the wire. Small replies stay raw.
+    if (res.acceptGzip && body.length > 1024) {
+      const gz = await gzipAsync(body);
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Encoding': 'gzip', 'Content-Length': gz.length, Vary: 'Accept-Encoding' });
+      res.end(gz);
+      return;
+    }
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Length': body.length });
+    res.end(body);
   }
   function checkOrigin(req) {
     if (['GET', 'HEAD'].includes(req.method) || !req.headers.origin) return;
@@ -194,6 +221,7 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
   }
   const app = http.createServer(async (req, res) => {
     try {
+      res.acceptGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
       const url = new URL(req.url, 'http://localhost');
       if (url.pathname === '/api/config' && req.method === 'GET') { await send(res, 200, { ...release, mode: token || googleClientId ? 'remote' : 'local', googleClientId, telegramEnabled: Boolean(token), aiEnabled: Boolean(aiParser?.enabled || aiChat?.enabled || aiSummarizer?.enabled) }); return; }
       if (url.pathname === '/api/rates' && req.method === 'GET') {
@@ -460,9 +488,11 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
       const publicName = ['/logo.png', '/logo.jpg', '/apple-touch-icon.png', '/apple-touch-icon-180x180.png', '/manifest.webmanifest'].includes(url.pathname) && path.basename(url.pathname);
       if (['GET', 'HEAD'].includes(req.method) && (isIndex || asset || publicName)) {
         const file = isIndex ? path.join(root, 'dist/index.html') : asset ? path.join(root, 'dist/assets', asset) : path.join(root, 'public', publicName);
-        let content; try { content = await readFile(file); } catch (error) { if (error.code === 'ENOENT') fail('errorNotFound', 404); throw error; }
-        res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': asset ? 'public, max-age=31536000, immutable' : 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' });
-        res.end(req.method === 'HEAD' ? undefined : content); return;
+        let entry; try { entry = await staticFile(file); } catch (error) { if (error.code === 'ENOENT') fail('errorNotFound', 404); throw error; }
+        const gz = res.acceptGzip && entry.gz;
+        const body = gz ? entry.gz : entry.raw;
+        res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': asset ? 'public, max-age=31536000, immutable' : 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Length': body.length, ...(gz ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}) });
+        res.end(req.method === 'HEAD' ? undefined : body); return;
       }
       fail('errorNotFound', 404);
     } catch (error) {
