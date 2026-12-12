@@ -3,6 +3,7 @@ import { gzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MAX_IMPORT_FILE_BYTES, MAX_IMPORT_TEXT, IMPORT_MIME_TYPES, IMAGE_MIME_TYPES, extractImportText } from './import-files.mjs';
@@ -33,6 +34,17 @@ const gzipAsync = promisify(gzip);
 // and index.html only changes with a deploy, so a process-lifetime cache is
 // exact. Restart the process to pick up a rebuilt dist locally.
 const staticCache = new Map();
+// A webview that cached an older index.html asks for bundle hashes that no
+// longer exist; a 404 there leaves a dead page that ignores every tap.
+// Redirect those stale bundle requests to the current files so the old shell
+// boots the new app instead (the #root mount point never changes).
+const currentBundles = {};
+try {
+  for (const name of readdirSync(path.join(root, 'dist/assets'))) {
+    const match = /^index-[A-Za-z0-9_-]+\.(js|css)$/.exec(name);
+    if (match) currentBundles[`.${match[1]}`] = name;
+  }
+} catch { /* no dist yet (local dev): stale requests keep the plain 404 */ }
 async function staticFile(file) {
   let entry = staticCache.get(file);
   if (!entry) {
@@ -488,7 +500,12 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
       const publicName = ['/logo.png', '/logo.jpg', '/apple-touch-icon.png', '/apple-touch-icon-180x180.png', '/manifest.webmanifest'].includes(url.pathname) && path.basename(url.pathname);
       if (['GET', 'HEAD'].includes(req.method) && (isIndex || asset || publicName)) {
         const file = isIndex ? path.join(root, 'dist/index.html') : asset ? path.join(root, 'dist/assets', asset) : path.join(root, 'public', publicName);
-        let entry; try { entry = await staticFile(file); } catch (error) { if (error.code === 'ENOENT') fail('errorNotFound', 404); throw error; }
+        let entry; try { entry = await staticFile(file); } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+          const current = asset && currentBundles[path.extname(asset)];
+          if (current && current !== asset) { res.writeHead(302, { Location: `/assets/${current}`, 'Cache-Control': 'no-store' }); res.end(); return; }
+          fail('errorNotFound', 404);
+        }
         const gz = res.acceptGzip && entry.gz;
         const body = gz ? entry.gz : entry.raw;
         res.writeHead(200, { 'Content-Type': types[path.extname(file)] || 'application/octet-stream', 'Cache-Control': asset ? 'public, max-age=31536000, immutable' : 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Length': body.length, ...(gz ? { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' } : {}) });
