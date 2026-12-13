@@ -146,19 +146,30 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
     if (session && session.expiresAt > at && db.users[session.userId] && session.userId === uid) return { uid };
     return { uid, sessionToken: issueSession(db, uid, at) };
   }
+  // A body that stalls mid-transfer (flaky mobile network, buffering proxy)
+  // must fail fast instead of hanging the request forever.
+  async function readBody(req, maxBytes) {
+    const chunks = []; let length = 0;
+    const read = (async () => {
+      for await (const chunk of req) { length += chunk.length; if (length > maxBytes) fail('errorTooLarge', 413); chunks.push(chunk); }
+      return Buffer.concat(chunks);
+    })();
+    let timer;
+    const stalled = new Promise((_, reject) => { timer = setTimeout(() => reject(new RequestError('errorNetwork', 408)), 10000); });
+    try { return await Promise.race([read, stalled]); }
+    catch (error) { req.destroy(); throw error; }
+    finally { clearTimeout(timer); }
+  }
   async function bodyOf(req, maxBytes = 32768) {
     if (!String(req.headers['content-type']).startsWith('application/json')) fail('errorJson', 415);
-    const chunks = []; let length = 0;
-    for await (const chunk of req) { length += chunk.length; if (length > maxBytes) fail('errorTooLarge', 413); chunks.push(chunk); }
+    const raw = await readBody(req, maxBytes);
     let body;
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { fail('errorJson'); }
+    try { body = JSON.parse(raw.toString('utf8')); } catch { fail('errorJson'); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) fail('errorJson');
     return body;
   }
   async function rawBody(req, maxBytes) {
-    const chunks = []; let length = 0;
-    for await (const chunk of req) { length += chunk.length; if (length > maxBytes) fail('errorTooLarge', 413); chunks.push(chunk); }
-    return Buffer.concat(chunks);
+    return readBody(req, maxBytes);
   }
   function safeTokenEqual(actual, expected) {
     if (typeof actual !== 'string' || typeof expected !== 'string' || !actual || !expected) return false;
