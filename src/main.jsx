@@ -14,4 +14,20 @@ import './type-system.css';
 import './keypad-motion.css';
 import App from './App.jsx';
 
+// Report frontend crashes to the server log (deduped, capped) so a dead page
+// on someone's phone leaves evidence instead of silence.
+{
+  const seen = new Set();
+  const report = (message, stack) => {
+    const key = String(message || '').slice(0, 120);
+    if (!key || seen.has(key) || seen.size >= 5) return;
+    seen.add(key);
+    try {
+      fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: key, stack: String(stack || '').slice(0, 800) }), keepalive: true }).catch(() => {});
+    } catch { /* reporting must never break the app */ }
+  };
+  window.addEventListener('error', event => report(event.message, event.error?.stack));
+  window.addEventListener('unhandledrejection', event => report(event.reason?.message || event.reason, event.reason?.stack));
+}
+
 createRoot(document.getElementById('root')).render(<App />);

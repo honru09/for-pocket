@@ -11,6 +11,11 @@ export const emptyState = () => ({ version: 2, revision: 0, users: {}, identitie
 export function createStore(dataDir, { debounceMs = 40, logger = console } = {}) {
   const file = path.join(dataDir, '_pocket-v2.json');
   let state;
+  // Serialized form of `state`, kept in step so change detection costs one
+  // stringify per run instead of two, and the flush writes this exact string
+  // instead of serializing again. On a multi-MB ledger behind FUSE storage
+  // those extra passes were seconds of queue time for every request.
+  let serialized = null;
   let needsPersist = false;
   let dirty = false;
   let queue = Promise.resolve();
@@ -30,6 +35,7 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
       syncAllLedgerGroups(candidate);
       candidate.ledgerSyncVersion = 2;
       state = candidate;
+      serialized = null;
       needsPersist = true;
       dirty = true;
       return state;
@@ -54,6 +60,7 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
     }
     const changed = syncAllLedgerGroups(candidate);
     state = candidate;
+    serialized = migrationNeeded || changed ? null : source;
     if (migrationNeeded || changed) { needsPersist = true; dirty = true; }
     return state;
   }
@@ -108,11 +115,11 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
     return db;
   }
 
-  async function writeSnapshot(snapshot) {
+  async function writeSnapshot(text) {
     await mkdir(dataDir, { recursive: true });
     const temp = `${file}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temp, JSON.stringify(snapshot), { mode: 0o600 });
+      await writeFile(temp, text, { mode: 0o600 });
       // Antivirus scanners and readers can briefly hold the destination on
       // Windows. Retry the atomic swap without exposing a partial JSON file.
       for (let attempt = 0; ; attempt++) {
@@ -134,10 +141,11 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
   async function flushLoop({ waitForQueue = true } = {}) {
     if (waitForQueue) await queue.catch(() => {});
     while (dirty) {
-      const snapshot = state;
+      if (serialized === null) serialized = JSON.stringify(state);
+      const text = serialized;
       dirty = false;
       try {
-        await writeSnapshot(snapshot);
+        await writeSnapshot(text);
       } catch (error) {
         dirty = true;
         throw error;
@@ -196,10 +204,15 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
         const current = await load();
         const next = structuredClone(current);
         const result = await callback(next);
-        // Read-only polls do not rewrite the database or increment its revision.
-        if (needsPersist || JSON.stringify(current) !== JSON.stringify(next)) {
+        // Read-only polls do not rewrite the database or increment its
+        // revision. One stringify of the clone, compared against the cached
+        // serialization of the current state, decides.
+        if (serialized === null) serialized = JSON.stringify(current);
+        const nextText = JSON.stringify(next);
+        if (needsPersist || nextText !== serialized) {
           next.revision = current.revision + 1;
           state = next;
+          serialized = JSON.stringify(next);
           needsPersist = false;
           dirty = true;
           scheduleFlush();

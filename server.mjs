@@ -208,10 +208,22 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
       telegramUserId: String(req.headers['x-telegram-user-id'] || '').trim() };
   }
   async function send(res, status, data) {
-    // Request-based Cloud Run CPU can pause after the response. Unless the
-    // operator explicitly enables background persistence, finish writes before
-    // acknowledging success there. Local requests keep the debounced fast path.
-    if (!asyncPersist && status < 400) await store.flush();
+    // Request-based Cloud Run CPU can pause after the response, so writes
+    // normally finish before success is acknowledged. But the snapshot lives
+    // on FUSE storage where a full-file write can take seconds; holding every
+    // response hostage to it made the whole app feel unreachable. Cap the
+    // wait: the flush keeps running in the background (dirty state is only
+    // cleared by a completed write, and the client outbox retries entries),
+    // while the response goes out on time.
+    if (!asyncPersist && status < 400) {
+      let timer, flushError = null;
+      const capped = new Promise(resolve => { timer = setTimeout(resolve, 700); });
+      await Promise.race([store.flush().catch(error => { flushError = error; }), capped]);
+      clearTimeout(timer);
+      // A flush that definitively failed still fails the request; only a
+      // flush that is merely slow is allowed to finish in the background.
+      if (flushError) throw flushError;
+    }
     const body = Buffer.from(JSON.stringify(data));
     // Profile payloads carry avatar data URLs and ledger history; gzip cuts
     // them several-fold on the wire. Small replies stay raw.
@@ -249,7 +261,19 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
           const value = { base, rates: { [base]: 1, ...(data.rates || {}) }, date: data.date || new Date(now()).toISOString().slice(0, 10) };
           ratesCache.set(key, { value, expiresAt: now() + 3600000 });
           await send(res, 200, value); return;
-        } catch { fail('errorNetwork', 503); }
+        } catch {
+          // A stale rate beats an error for a preview number.
+          if (cached) { await send(res, 200, { ...cached.value, stale: true }); return; }
+          fail('errorNetwork', 503);
+        }
+      }
+      if (url.pathname === '/api/client-log' && req.method === 'POST') {
+        // Frontend crash reports land in the server log so a "won't open"
+        // report can be diagnosed from evidence instead of guesswork.
+        limit(`client-log:${req.socket.remoteAddress}`, 10);
+        const report = await bodyOf(req, 4096).catch(() => null);
+        if (report) console.error('CLIENT-ERROR', JSON.stringify({ message: String(report.message || '').slice(0, 300), stack: String(report.stack || '').slice(0, 800), view: String(report.view || '').slice(0, 40), ready: Boolean(report.ready) }));
+        await send(res, 200, { ok: true }); return;
       }
       if (url.pathname.startsWith('/api/')) {
         checkOrigin(req);
@@ -271,24 +295,25 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
             if (typeof cronBody.circleId !== 'string' || typeof cronBody.burstId !== 'string' || cronBody.circleId.length > 80 || cronBody.burstId.length > 80) fail('errorReaction',400);
             const result=await reactionNotifications.deliver({circleId:cronBody.circleId,burstId:cronBody.burstId,scheduledFor:cronBody.scheduledFor,at:now()});
             await store.flush();
+            // Cloud Tasks drives this route: 503 is its retry signal, with
+            // proper backoff. (Scheduler-driven tick/digest answer 200 on
+            // failure instead, to avoid a tightening retry storm.)
             await send(res,result.failed ? 503 : 200,result); return;
           }
           if (cronDigestRoute) {
             if (typeof cronBody.slot !== 'string' || !['morning', 'noon', 'evening'].includes(cronBody.slot)) fail('errorAiInput', 400);
             const ledgerId = cronBody.ledgerId === undefined ? '' : String(cronBody.ledgerId || '').trim();
             const result = await digestService.processSlot(cronBody.slot, { ledgerId, at: now() });
-            const status = result.results?.some(item => item?.deliveryFailed) ? 503 : 200;
-            if (status >= 500) await store.flush();
-            await send(res, status, result); return;
+            if (result.results?.some(item => item?.deliveryFailed)) await store.flush();
+            await send(res, 200, result); return;
           }
           const at=now();
           const result = await digestService.tick({ at });
           result.reminders = await missingEntryReminders.tick({ at });
           result.reactions = await reactionNotifications.tick({ at });
           result.cleanup = await pushCleanup.tick({ at });
-          const status = result.reminders.failed || result.reactions.failed || result.cleanup.failed || result.results?.some(batch => batch?.results?.some(item => item?.deliveryFailed)) ? 503 : 200;
-          if (status >= 500) await store.flush();
-          await send(res, status, result); return;
+          if (result.reminders.failed || result.reactions.failed || result.cleanup.failed || result.results?.some(batch => batch?.results?.some(item => item?.deliveryFailed))) await store.flush();
+          await send(res, 200, result); return;
         }
         const aiRoute = url.pathname === '/api/ai/parse-expense' && req.method === 'POST';
         const telegramAiRoute = url.pathname === '/api/ai/telegram-parse' && req.method === 'POST';
