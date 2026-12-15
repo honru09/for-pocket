@@ -216,9 +216,24 @@ export function createStore(dataDir, { debounceMs = 40, logger = console } = {})
           needsPersist = false;
           dirty = true;
           scheduleFlush();
+          // A profile built inside the callback carries the pre-commit
+          // revision; hand the client the committed one so its next
+          // incremental poll can actually match.
+          if (result && typeof result === 'object') {
+            if (typeof result.revision === 'number') result.revision = next.revision;
+            if (result.profile && typeof result.profile.revision === 'number') result.profile.revision = next.revision;
+          }
         }
         return result;
       });
+      queue = task;
+      return task;
+    },
+    // Read-only fast path for high-frequency polls: same serial queue (so the
+    // snapshot is consistent), but no clone, no change detection, no persist.
+    // The callback receives the live state and must not mutate it.
+    async read(callback) {
+      const task = queue.catch(() => {}).then(async () => callback(await load()));
       queue = task;
       return task;
     },

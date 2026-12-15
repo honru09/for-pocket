@@ -468,6 +468,27 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
           } catch { fail('errorGoogleCredential', 401); }
         }
         const route = url.pathname.slice(4);
+        // Incremental profile poll: when the client's revision is current,
+        // answer with a tiny unchanged marker instead of re-sending the whole
+        // ledger (avatars included) every few seconds. Auth is still verified
+        // read-only; anything ambiguous falls through to the full path.
+        if (route === '/profile' && req.method === 'GET' && url.searchParams.has('rev')) {
+          const known = Number(url.searchParams.get('rev'));
+          const unchanged = await store.read(db => {
+            if (!Number.isSafeInteger(known) || known !== db.revision) return false;
+            const bearer = /^Bearer (.+)$/.exec(req.headers.authorization || '')?.[1];
+            const session = bearer && db.sessions[hash(bearer)];
+            if (session && session.expiresAt > now() && db.users[session.userId]) return true;
+            const raw = req.headers['x-telegram-init-data'];
+            if (!raw) return false;
+            try {
+              const user = validateInitData(raw, token, { maxAgeSeconds, now: now() });
+              const uid = db.identities[`telegram:${user.id}`] || (db.users[String(user.id)] ? String(user.id) : null);
+              return Boolean(uid && db.users[uid]);
+            } catch { return false; }
+          });
+          if (unchanged) { await send(res, 200, { unchanged: true, revision: known }); return; }
+        }
         // Keep the authenticated actor available to post-commit hooks.  The
         // Telegram companion sync uses it to avoid sending the entry back to
         // the person who just recorded it from the Mini App.
@@ -520,15 +541,13 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
         const response = req.telegramSessionToken && result && typeof result === 'object' && !Array.isArray(result)
           ? { ...result, sessionToken: req.telegramSessionToken }
           : result;
-        if (deliverCompanion && asyncPersist) {
-          // Explicit background mode keeps its immediate HTTP acknowledgement;
-          // only the notification waits for durable storage in the background.
-          await send(res, 200, response);
-          queueCompanionDelivery(deliverCompanion);
-          return;
-        }
-        if (deliverCompanion) await deliverCompanionAfterPersist(deliverCompanion);
-        await send(res, 200, response); return;
+        // The companion notification (Telegram Bot API, seconds on a slow
+        // day) never blocks the write acknowledgement. send() still fails
+        // the request if persistence definitively fails, and the queued
+        // delivery itself waits for the durable flush before announcing.
+        await send(res, 200, response);
+        if (deliverCompanion) queueCompanionDelivery(deliverCompanion);
+        return;
       }
       if (['/health', '/healthz'].includes(url.pathname)) { await send(res, 200, { ok: true, ...release }); return; }
       const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json' };
@@ -573,6 +592,9 @@ export function createApp({ token = process.env.BOT_TOKEN || '', dataDir = path.
     return app;
   };
   app.flushStore = () => store.flush();
+  // Companion notifications dispatch after the response; tests and graceful
+  // shutdown wait for them through here.
+  app.settleCompanionDeliveries = () => Promise.allSettled([...companionDeliveries]);
   // Exposed only on the in-process server object for tests and local
   // scheduler setup; it is never returned by an HTTP route.
   app.cronSecret = resolvedCronSecret;

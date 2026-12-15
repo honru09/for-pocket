@@ -301,7 +301,7 @@ export default function App() {
   const timezoneSync = useRef(null);
   const [profile, setProfile] = useState(null), [settings, setSettings] = useState(() => initialSettings(language));
   const [draft, setDraft] = useState(blankDraft), [view, setView] = useState('record'), [ready, setReady] = useState(false), [busy, setBusy] = useState(false);
-  const [isRemote, setRemote] = useState(false), [config, setConfig] = useState({}), [notice, setNotice] = useState(null), [failed, setFailed] = useState(false), [syncFailed, setSyncFailed] = useState(false);
+  const [isRemote, setRemote] = useState(false), [config, setConfig] = useState({}), [notice, setNotice] = useState(null), [failed, setFailed] = useState(false), [syncFailed, setSyncFailed] = useState(false), [authExpired, setAuthExpired] = useState(false);
   const [postcard, setPostcard] = useState(null);
   const [reactionHost, setReactionHost] = useState(null);
   const [picker, setPicker] = useState(false), [period, setPeriod] = useState('month'), [historyCurrency, setHistoryCurrency] = useState('JPY');
@@ -449,9 +449,9 @@ export default function App() {
         }
         const p = await backend.getProfile(); if (cancelled) return;
         if (backend === service.current && JSON.stringify(p) !== JSON.stringify(currentProfile.current)) apply(p);
-        setSyncFailed(false);
+        setSyncFailed(false); setAuthExpired(false);
         if (confirmReady) setReady(true);
-      } catch { if (!cancelled) { setSyncFailed(true); if (confirmReady) setFailed(true); } }
+      } catch (error) { if (!cancelled) { setSyncFailed(true); if (error?.status === 401 && !telegram?.initData) setAuthExpired(true); if (confirmReady) setFailed(true); } }
       flushRestored();
     }
     async function boot() {
@@ -528,23 +528,34 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (!ready) return;
-    let cancelled = false, refreshing = false;
+    let cancelled = false, refreshing = false, failures = 0, timer = null;
+    const schedule = () => {
+      if (!isRemote || cancelled) return;
+      clearTimeout(timer);
+      // Healthy: 3s incremental poll. Failing (e.g. an expired web session):
+      // back off to a minute instead of hammering the server with 401s;
+      // focus/visibility still retry immediately.
+      timer = setTimeout(refresh, failures === 0 ? 3000 : Math.min(60000, 3000 * 2 ** failures));
+    };
     const refresh = async () => {
-      if (document.hidden || busyRef.current || refreshing || pendingWrites.current.size || entryOperations.current.pending.size || settingWrites.current.size) return;
+      if (document.hidden || busyRef.current || refreshing || pendingWrites.current.size || entryOperations.current.pending.size || settingWrites.current.size) { schedule(); return; }
       const backend = service.current, version = epoch.current; refreshing = true;
       try {
-        const p = await backend.getProfile();
+        const p = await backend.getProfile(currentProfile.current?.revision);
+        failures = 0;
         if (!cancelled && !busyRef.current && version === epoch.current && backend === service.current) {
-          if (JSON.stringify(p) !== JSON.stringify(currentProfile.current)) apply(p);
-          setSyncFailed(false); setToday(dateKey(new Date(), timezone));
+          if (!p?.unchanged && JSON.stringify(p) !== JSON.stringify(currentProfile.current)) apply(p);
+          setSyncFailed(false); setAuthExpired(false); setToday(dateKey(new Date(), timezone));
         }
-      } catch { if (!cancelled) setSyncFailed(true); }
-      finally { refreshing = false; }
+      } catch (error) {
+        failures = error?.status === 401 ? 5 : failures + 1;
+        if (!cancelled) { setSyncFailed(true); if (error?.status === 401 && !telegram?.initData) setAuthExpired(true); }
+      } finally { refreshing = false; schedule(); }
     };
     const storage = e => { if (e.key === PREVIEW_KEY && !state.current.isRemote) refresh(); };
-    const timer = isRemote ? setInterval(refresh, 3000) : null;
+    schedule();
     document.addEventListener('visibilitychange', refresh); window.addEventListener('focus', refresh); window.addEventListener('storage', storage);
-    return () => { cancelled = true; clearInterval(timer); document.removeEventListener('visibilitychange', refresh); window.removeEventListener('focus', refresh); window.removeEventListener('storage', storage); };
+    return () => { cancelled = true; clearTimeout(timer); document.removeEventListener('visibilitychange', refresh); window.removeEventListener('focus', refresh); window.removeEventListener('storage', storage); };
   }, [ready, isRemote, apply]);
   useEffect(() => { document.documentElement.lang = locale; document.title = `for. · ${t('title')}`; }, [locale, t]);
   useEffect(() => { document.documentElement.dataset.theme = settings.theme || 'matcha'; }, [settings.theme]);
@@ -1119,6 +1130,7 @@ export default function App() {
     </header>
 
     {failedCount > 0 && <button type="button" className="sync-retry-banner" onClick={retryWrites}>{t('retryUnconfirmed', { n: failedCount })}</button>}
+    {authExpired && view !== 'account' && <div className="auth-expired-banner" role="alert"><span>{t('errorSignIn')}</span><button type="button" onClick={() => navigate('account')}>{t('signIn')}</button></div>}
     {failed && !ready && <div className="boot-failed" role="alert"><div className="boot-failed-mark">for.</div><p>{t('unavailable')}</p><button type="button" className="boot-failed-retry" onClick={() => setRetryCount(n => n + 1)}>{t('retry')}</button></div>}
     <main key={view} ref={pageRef} id={`${view}-view`} className="page">{view !== 'record' && view !== 'history' && <div className="page-heading"><h1 id={`${view}-title`} tabIndex={-1}>{t(titleKey)}</h1>{secondary && <Button mode="plain" size="s" className="text-button" onClick={() => navigate(view === 'settings' ? 'record' : 'settings')}>{t('back')}</Button>}</div>}
     {view === 'record' && <><div className="today-strip"><span className="today-icon" aria-hidden="true"><Icon name="arrowDown"/></span><div><span>{t('todayTotal')}</span><strong id="today-total">{money(todayExpense)}</strong></div><Button id="edit-draft-time" mode="plain" className={`date-label date-button ${draft.occurredAt ? 'has-custom-time' : ''}`} aria-label={t('editEntryTime')} disabled={disabled} onClick={() => setTimeEditor({})}><Icon name="clock"/>{new Intl.DateTimeFormat(locale, { month:'short',day:'numeric', ...(draft.occurredAt ? { hour:'2-digit',minute:'2-digit',hourCycle:'h23' } : {}) }).format(new Date(draft.occurredAt || Date.now()))}</Button><Button id="open-ai-import" mode="plain" className="ai-quick-trigger" aria-label={t('aiImportTitle')} title={t('aiImportTitle')} disabled={busy} onClick={() => navigate('ai-import')}><Icon name="receipt"/></Button></div>{clipboardSuggestion && <button type="button" className="clipboard-capsule" onClick={applyClipboard}><Icon name="clip"/><span>{t('clipboardFound',{ amount:money(clipboardSuggestion.amountMinor, clipboardSuggestion.currency) })}</span><b>{t('clipboardFill')}</b></button>}{dueRecurring.length > 0 && <div className="recurring-due" role="status"><span>{t('recurringDue',{ n:dueRecurring.length })}</span><div>{dueRecurring.slice(0,2).map(item => <button type="button" key={item.id} onClick={() => applyRecurring(item)}>{categoryDisplayLabel(categories.find(c => c.id === item.categoryId) || {}, settings.language)} · {money(item.amountMinor,item.currency)}</button>)}</div></div>}<div className="record-layout"><section ref={stageRef} className={`amount-stage ${draft.raw.length >= 6 ? 'long-amount' : ''} ${draft.type === 'income' ? 'is-income' : ''}`} aria-label={t('amountInput')}><div className="amount-meta"><div className="type-toggle-pill" role="group" aria-label={t('transactionType')}>{['expense','income'].map(type => <Tappable Component="button" type="button" key={type} className={`type-pill-btn ${draft.type === type ? `active type-${type}` : ''}`} aria-pressed={draft.type === type} disabled={disabled} onClick={() => { editDraft({ type, selected:null }); haptic(); }}>{t(type)}</Tappable>)}</div><Select id="currency" className="currency-control" aria-label={t('currency')} value={draftCurrency} data-suggested={Boolean(draft.suggestedCurrency === draftCurrency && !draft.currencyManual)} title={draft.suggestedCurrency ? `${t('locationCurrency')} · ${draft.suggestedCurrency}` : t('currency')} disabled={disabled} onChange={e => { const currency=e.target.value; editDraft({ currency, currencyManual:true, raw:currency === 'JPY' ? draft.raw.replace(/\.[^+]+/g,'').replace(/\.$/,'') : draft.raw }); }}>{Object.keys(CURRENCIES).map(c => <option key={c} value={c}>{c}{draft.suggestedCurrency === c && draftCurrency !== c ? ` · ${t('locationCurrency')}` : ''}</option>)}</Select></div><div className="amount-line" onPointerDown={event => { amountSwipe.current = { x:event.clientX, y:event.clientY }; }} onPointerUp={event => { const start = amountSwipe.current; amountSwipe.current = null; if (!start || disabled) return; if (start.x - event.clientX >= 48 && Math.abs(event.clientY - start.y) <= 28) { setKeyVisual('backspace', true); pushKey('backspace'); setTimeout(() => setKeyVisual('backspace', false), 130); } }}><span className="currency-symbol">{draft.type === 'income' ? '+' : ''}{CURRENCIES[draftCurrency].symbol}</span><output id="amount-display" data-length={draft.raw.length < 6 ? 'short' : draft.raw.length > 9 ? 'long' : draft.raw.length} aria-label={t('currentAmount')} style={{ '--amount-chars':amount.length }}><AmountDigits text={amount}/></output><span className="input-caret" aria-hidden="true"/></div><div className="amount-bottom"><span>{(draft.selected ? categoryDisplayLabel(categories.find(c => c.id === draft.selected) || {}, settings.language) : '')}</span>{ratePreview && <small className="rate-preview">≈ {money(ratePreview.minor, ratePreview.currency)}</small>}</div><PocketMascot mascotRef={mascotRef} t={t} environment={mascotEnvironment} onTap={haptic} canConfirm={Boolean(!disabled && amountMinor && draft.selected && draft.consumer)} busy={busy} celebrate={celebration} receiving={Boolean(noteFlight)} confirmLabel={saveLabel} onConfirm={save}/></section>

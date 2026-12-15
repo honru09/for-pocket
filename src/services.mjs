@@ -203,7 +203,7 @@ export function remoteService(telegram) {
     return track(await request(route, method, body), sequence);
   };
   return {
-    getProfile: async () => { const sequence = ++profileRequestSequence; await exchangeTelegram(); return track(await request('/profile'), sequence); },
+    getProfile: async knownRevision => { const sequence = ++profileRequestSequence; await exchangeTelegram(); const query = Number.isSafeInteger(knownRevision) ? `?rev=${knownRevision}` : ''; return track(await request(`/profile${query}`), sequence); },
     syncTimezone: (timezone, scope = ledgerId) => request('/timezone', 'PUT', { timezone, ledgerId:scope }),
     saveSettings: ({ consumers, ...settings }, scope = ledgerId) => profileAction('/settings', { ...settings, ledgerId: scope }, 'PUT'),
     saveFixedCapital: async (capital, scope = ledgerId) => {

@@ -46,6 +46,9 @@ async function fixture(t, { asyncPersist = false } = {}) {
     });
     const data = await response.json();
     assert.equal(response.status, expectedStatus, JSON.stringify(data));
+    // Companion notifications dispatch after the response; settle them so
+    // assertions observe the same completed effects as synchronous delivery.
+    await app.settleCompanionDeliveries();
     return data;
   }
   const created = await request('/circles/create', { body: { name: 'Two' } });

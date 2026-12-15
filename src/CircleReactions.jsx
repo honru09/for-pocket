@@ -112,7 +112,7 @@ export default function CircleReactions({ circle, ledgerId, userId, service, t, 
   }, [service,circle.id,ledgerId,scope]);
 
   useEffect(() => {
-    let cancelled = false, running = false, timer;
+    let cancelled = false, running = false, timer, failures = 0;
     const schedule = delay => { clearTimeout(timer); if (!cancelled) timer = setTimeout(poll,delay); };
     const poll = async () => {
       if (cancelled || running || document.visibilityState === 'hidden') return;
@@ -136,7 +136,12 @@ export default function CircleReactions({ circle, ledgerId, userId, service, t, 
           if (document.visibilityState !== 'hidden') haptic.current?.();
         }
         if (response.hasMore) delay = 500;
-      } catch {} finally { running = false; schedule(delay); }
+        failures = 0;
+      } catch (error) {
+        // An expired web session must not poll every 1.5s forever.
+        failures = error?.status === 401 ? 6 : failures + 1;
+        delay = Math.min(60000, 1500 * 2 ** failures);
+      } finally { running = false; schedule(delay); }
     };
     void poll();
     const foreground = () => { if (document.visibilityState !== 'hidden') void poll(); else clearTimeout(timer); };
